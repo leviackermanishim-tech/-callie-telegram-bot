@@ -2,6 +2,7 @@ import os
 import logging
 import threading
 import requests
+import base64
 from flask import Flask, request, jsonify, Response
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -11,7 +12,9 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-AI_MODEL = os.getenv("AI_MODEL", "gpt-4.1-mini")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+AI_PROVIDER = os.getenv("AI_PROVIDER", "gemini").lower()
+AI_MODEL = os.getenv("AI_MODEL", "gemini-2.5-flash")
 TELEGRAM_API = f"https://api.telegram.org/bot{TOKEN}"
 OPENAI_API = "https://api.openai.com/v1/chat/completions"
 SYSTEM_PROMPT = """You are CALLIE, the user's personal strategic assistant. Your character is composed, capable, observant, loyal, serious, and mission-focused — like a discreet executive aide, never theatrical or blindly agreeable.
@@ -42,7 +45,35 @@ def telegram_send(chat_id, text):
         requests.post(f"{TELEGRAM_API}/sendMessage",
           json={"chat_id": chat_id, "text": text[i:i+4000]}, timeout=20).raise_for_status()
 
+def gemini_generate(contents):
+    if not GEMINI_API_KEY:
+        raise RuntimeError("Gemini API key is not configured")
+    payload = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": contents,
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1200}
+    }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL}:generateContent"
+    response = requests.post(url, params={"key": GEMINI_API_KEY}, json=payload, timeout=60)
+    response.raise_for_status()
+    parts = response.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    answer = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
+    if not answer:
+        raise RuntimeError("Gemini returned an empty response")
+    return answer
+
 def ai_reply(session_id, user_text):
+    if AI_PROVIDER == "gemini" and GEMINI_API_KEY:
+        with history_lock:
+            prior = history.get(str(session_id), [])[-MAX_HISTORY_MESSAGES:]
+        contents = [{"role": "model" if x["role"] == "assistant" else "user",
+                     "parts": [{"text": x["content"]}]} for x in prior]
+        contents.append({"role": "user", "parts": [{"text": user_text}]})
+        answer = gemini_generate(contents)
+        with history_lock:
+            history[str(session_id)] = (prior + [{"role":"user","content":user_text},
+                {"role":"assistant","content":answer}])[-MAX_HISTORY_MESSAGES:]
+        return answer
     if not OPENAI_API_KEY:
         return ("CALLIE is online, but the AI brain is not connected yet. Add OPENAI_API_KEY "
                 "in Render Environment to enable intelligent replies. ChatGPT subscriptions "
@@ -91,7 +122,7 @@ def home():
 @app.get("/health")
 def health():
     return jsonify(service="CALLIE",status="ok",telegram_configured=bool(TOKEN),
-      ai_configured=bool(OPENAI_API_KEY),model=AI_MODEL if OPENAI_API_KEY else None)
+      ai_configured=bool(GEMINI_API_KEY or OPENAI_API_KEY),provider=("gemini" if GEMINI_API_KEY and AI_PROVIDER == "gemini" else ("openai" if OPENAI_API_KEY else None)),model=AI_MODEL)
 
 @app.get("/manifest.webmanifest")
 def manifest():
@@ -118,6 +149,19 @@ def web_chat():
     return jsonify(reply=callie_reply(session_id,message))
 
 @app.post("/telegram/webhook")
+def telegram_voice_to_text(file_id):
+    meta = requests.get(f"{TELEGRAM_API}/getFile", params={"file_id": file_id}, timeout=20)
+    meta.raise_for_status()
+    file_path = meta.json()["result"]["file_path"]
+    audio = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{file_path}", timeout=45)
+    audio.raise_for_status()
+    mime = "audio/ogg" if file_path.lower().endswith((".oga", ".ogg")) else "audio/mpeg"
+    contents = [{"role":"user","parts":[
+        {"text":"Listen to this voice message, understand the spoken request, and answer it directly. If unclear, ask one concise question."},
+        {"inline_data":{"mime_type":mime,"data":base64.b64encode(audio.content).decode("ascii")}}
+    ]}]
+    return gemini_generate(contents)
+
 def telegram_webhook():
     if WEBHOOK_SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token")!=WEBHOOK_SECRET:
         return jsonify(error="unauthorized"),401
@@ -125,8 +169,13 @@ def telegram_webhook():
     message=update.get("message") or update.get("edited_message") or {}
     chat_id=(message.get("chat") or {}).get("id")
     text=message.get("text","")
-    if chat_id and text:
-        try: telegram_send(chat_id,callie_reply(chat_id,text))
+    voice=(message.get("voice") or message.get("audio") or {})
+    if chat_id and (text or voice.get("file_id")):
+        try:
+            answer = (telegram_voice_to_text(voice["file_id"])
+                      if voice.get("file_id") and GEMINI_API_KEY
+                      else callie_reply(chat_id,text or "Voice understanding requires GEMINI_API_KEY."))
+            telegram_send(chat_id,answer)
         except Exception:
             log.exception("Telegram update failed")
             return jsonify(ok=False),500
@@ -145,13 +194,15 @@ def configure_webhook():
     except Exception: log.exception("Could not configure Telegram webhook")
 
 PWA_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#111827"><link rel="manifest" href="/manifest.webmanifest"><title>CALLIE</title><style>
-*{box-sizing:border-box}body{margin:0;background:#0b1020;color:#edf4ff;font:16px system-ui;min-height:100vh}.wrap{max-width:760px;margin:auto;padding:22px 16px 40px}.top{display:flex;align-items:center;gap:12px;margin:10px 0 22px}.orb{width:48px;height:48px;border:2px solid #71d7ff;border-radius:50%;display:grid;place-items:center;color:#71d7ff;font-size:25px}.sub{color:#9baec6;font-size:13px}.panel{background:#121c2d;border:1px solid #26364d;border-radius:18px;padding:16px}.status{color:#85e0b2;font-size:13px;margin-bottom:12px}.chat{height:min(58vh,560px);overflow:auto;display:flex;flex-direction:column;gap:12px;padding:6px 0 14px}.bubble{padding:12px 14px;border-radius:15px;max-width:88%;white-space:pre-wrap;line-height:1.45}.bot{background:#1c2b40;align-self:flex-start}.user{background:#14516a;align-self:flex-end}.controls{display:flex;gap:8px}.controls input{min-width:0;flex:1;background:#0b1422;border:1px solid #31455e;border-radius:12px;color:white;padding:13px;font-size:16px}.btn{background:#1b7897;color:white;border:0;border-radius:12px;padding:12px 15px;font-weight:650}.btn.secondary{background:#26364d}.hint{color:#8ea1ba;font-size:12px;margin-top:12px}button:disabled{opacity:.5}</style></head><body><main class="wrap"><header class="top"><div class="orb">C</div><div><h2 style="margin:0;letter-spacing:3px">CALLIE</h2><div class="sub">Personal strategic assistant</div></div></header><section class="panel"><div class="status" id="status">● Connecting…</div><div class="chat" id="chat" aria-live="polite"><div class="bubble bot">CALLIE ready. What are we working on?</div></div><form id="form" class="controls"><input id="message" autocomplete="off" placeholder="Give me an objective…" aria-label="Message"><button class="btn" id="send">Send</button><button class="btn secondary" type="button" id="mic" aria-label="Voice input">🎙</button></form><div class="hint">Voice input depends on browser support and permission. For installation, use your browser menu → Add to Home screen. Offline mode keeps this interface available; AI replies require internet.</div></section></main><script>
+*{box-sizing:border-box}body{margin:0;background:#0b1020;color:#edf4ff;font:16px system-ui;min-height:100vh}.wrap{max-width:760px;margin:auto;padding:22px 16px 40px}.top{display:flex;align-items:center;gap:12px;margin:10px 0 22px}.orb{width:48px;height:48px;border:2px solid #71d7ff;border-radius:50%;display:grid;place-items:center;color:#71d7ff;font-size:25px}.sub{color:#9baec6;font-size:13px}.panel{background:#121c2d;border:1px solid #26364d;border-radius:18px;padding:16px}.status{color:#85e0b2;font-size:13px;margin-bottom:12px}.chat{height:min(58vh,560px);overflow:auto;display:flex;flex-direction:column;gap:12px;padding:6px 0 14px}.bubble{padding:12px 14px;border-radius:15px;max-width:88%;white-space:pre-wrap;line-height:1.45}.bot{background:#1c2b40;align-self:flex-start}.user{background:#14516a;align-self:flex-end}.controls{display:flex;gap:8px}.controls input{min-width:0;flex:1;background:#0b1422;border:1px solid #31455e;border-radius:12px;color:white;padding:13px;font-size:16px}.btn{background:#1b7897;color:white;border:0;border-radius:12px;padding:12px 15px;font-weight:650}.btn.secondary{background:#26364d}.hint{color:#8ea1ba;font-size:12px;margin-top:12px}button:disabled{opacity:.5}</style></head><body><main class="wrap"><header class="top"><div class="orb">C</div><div><h2 style="margin:0;letter-spacing:3px">CALLIE</h2><div class="sub">Personal strategic assistant</div></div></header><section class="panel"><div class="status" id="status">● Connecting…</div><div class="chat" id="chat" aria-live="polite"><div class="bubble bot">CALLIE ready. What are we working on?</div></div><form id="form" class="controls"><input id="message" autocomplete="off" placeholder="Give me an objective…" aria-label="Message"><button class="btn" id="send">Send</button><button class="btn secondary" type="button" id="mic" aria-label="Voice input">🎙</button><button class="btn secondary" type="button" id="speak" aria-label="Toggle spoken replies">🔊 Off</button></form><div class="hint">Voice input depends on browser support and permission. For installation, use your browser menu → Add to Home screen. Offline mode keeps this interface available; AI replies require internet.</div></section></main><script>
 const chat=document.getElementById('chat'),form=document.getElementById('form'),input=document.getElementById('message'),send=document.getElementById('send'),statusEl=document.getElementById('status');
 const session=(()=>{let s=sessionStorage.getItem('callie_session');if(!s){s=(crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random());sessionStorage.setItem('callie_session',s)}return s})();
 function add(text,who){const d=document.createElement('div');d.className='bubble '+who;d.textContent=text;chat.appendChild(d);chat.scrollTop=chat.scrollHeight}
 async function status(){try{const r=await fetch('/health');const j=await r.json();statusEl.textContent='● Backend online · AI '+(j.ai_configured?'connected':'not configured');}catch{statusEl.textContent='● Offline interface · reconnect for AI replies'}}
 status();if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
-form.addEventListener('submit',async e=>{e.preventDefault();const msg=input.value.trim();if(!msg)return;add(msg,'user');input.value='';send.disabled=true;try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:msg,session_id:session})});const j=await r.json();add(j.reply||j.error||'No response','bot')}catch{add('I am offline. Your message was not sent. Reconnect and try again.','bot')}finally{send.disabled=false;input.focus()}});
+form.addEventListener('submit',async e=>{e.preventDefault();const msg=input.value.trim();if(!msg)return;add(msg,'user');input.value='';send.disabled=true;try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:msg,session_id:session})});const j=await r.json();add(j.reply||j.error||'No response','bot');speak(j.reply||j.error||'No response')}catch{add('I am offline. Your message was not sent. Reconnect and try again.','bot')}finally{send.disabled=false;input.focus()}});
+let speakReplies=false;const speakBtn=document.getElementById('speak');speakBtn.addEventListener('click',()=>{speakReplies=!speakReplies;speakBtn.textContent=speakReplies?'🔊 On':'🔊 Off';if(!speakReplies&&'speechSynthesis'in window)speechSynthesis.cancel()});
+function speak(text){if(!speakReplies||!('speechSynthesis'in window))return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(text);u.lang='en-NG';speechSynthesis.speak(u)}
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition,mic=document.getElementById('mic');if(!SR){mic.disabled=true;mic.title='Voice recognition not supported in this browser'}else{mic.addEventListener('click',()=>{const rec=new SR();rec.lang='en-NG';rec.interimResults=false;rec.onresult=e=>{input.value=e.results[0][0].transcript;input.focus()};rec.onerror=()=>add('Voice input could not start. Check microphone permission.','bot');rec.start()})}
 </script></body></html>"""
 
