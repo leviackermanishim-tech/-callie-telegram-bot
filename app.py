@@ -15,6 +15,7 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 AI_PROVIDER = os.getenv("AI_PROVIDER", "gemini").lower()
 AI_MODEL = os.getenv("AI_MODEL", "gemini-2.5-flash")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
 TELEGRAM_API = f"https://api.telegram.org/bot{TOKEN}"
 OPENAI_API = "https://api.openai.com/v1/chat/completions"
 SYSTEM_PROMPT = """You are CALLIE, the user's personal strategic assistant. Your character is composed, capable, observant, loyal, serious, and mission-focused — like a discreet executive aide, never theatrical or blindly agreeable.
@@ -83,7 +84,7 @@ def ai_reply(session_id, user_text):
     payload = [{"role":"system","content":SYSTEM_PROMPT}] + prior + [{"role":"user","content":user_text}]
     response = requests.post(OPENAI_API,
       headers={"Authorization":f"Bearer {OPENAI_API_KEY}","Content-Type":"application/json"},
-      json={"model":AI_MODEL,"messages":payload,"temperature":0.7}, timeout=45)
+      json={"model":OPENAI_MODEL,"messages":payload,"temperature":0.7}, timeout=45)
     response.raise_for_status()
     answer = response.json()["choices"][0]["message"]["content"].strip()
     with history_lock:
@@ -98,7 +99,7 @@ def callie_reply(session_id, text):
         return "CALLIE online. Send me a goal, question, or decision. Commands: /status, /clear, /help."
     if command in ("/status","/brain"):
         return (f"CALLIE systems check\\nBackend: running\\nTelegram: {'connected' if TOKEN else 'not configured'}\\n"
-                f"AI brain: {'connected' if OPENAI_API_KEY else 'awaiting secure API key'}\\n"
+                f"AI brain: {'Gemini connected' if GEMINI_API_KEY and AI_PROVIDER == 'gemini' else ('OpenAI connected' if OPENAI_API_KEY else 'awaiting secure API key')}\\n"
                 "Conversation memory: temporary while this service is running\\n"
                 "Phone controls and always-on wake word: not enabled.")
     if command=="/clear":
