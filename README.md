@@ -44,3 +44,7 @@ Until those integrations are configured, CALLIE prepares research plans, structu
 - Always-on wake-word and native Android phone controls are not implemented.
 
 Never commit API keys, bot tokens or other secrets.
+
+
+## Zapier automation bridge
+The secured Zapier webhook bridge is available at `/api/automations/trigger`. See [ZAPIER_SETUP.md](ZAPIER_SETUP.md) for the one-time Catch Hook and Render environment-variable setup. No external action is considered complete until Zapier confirms receipt.
