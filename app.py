@@ -3,6 +3,7 @@ import logging
 import threading
 import requests
 import base64
+import hmac
 from flask import Flask, request, jsonify, Response
 from skill_registry import SKILLS, detect_skills
 
@@ -152,6 +153,38 @@ def unified_agent():
     except Exception:
         log.exception("Unified agent request failed")
         return jsonify(error="CALLIE could not process this request."), 500
+
+# CALLIE_ZAPIER_BRIDGE
+ZAPIER_WEBHOOK_URL = os.getenv("ZAPIER_WEBHOOK_URL", "").strip()
+CALLIE_AUTOMATION_SECRET = os.getenv("CALLIE_AUTOMATION_SECRET", "")
+
+@app.get("/api/automations/status")
+def automation_status():
+    return jsonify(provider="zapier", configured=bool(ZAPIER_WEBHOOK_URL and CALLIE_AUTOMATION_SECRET),
+                   requires=["ZAPIER_WEBHOOK_URL", "CALLIE_AUTOMATION_SECRET"])
+
+@app.post("/api/automations/trigger")
+def automation_trigger():
+    if not CALLIE_AUTOMATION_SECRET or not hmac.compare_digest(
+        request.headers.get("Authorization", ""), "Bearer " + CALLIE_AUTOMATION_SECRET
+    ):
+        return jsonify(error="unauthorized"), 401
+    if not ZAPIER_WEBHOOK_URL:
+        return jsonify(error="Zapier webhook is not configured"), 503
+    data = request.get_json(silent=True) or {}
+    event = str(data.get("event", "")).strip()
+    payload = data.get("payload", {})
+    if not event or len(event) > 80 or not isinstance(payload, dict):
+        return jsonify(error="Provide an event (max 80 chars) and an object payload"), 400
+    try:
+        result = requests.post(ZAPIER_WEBHOOK_URL,
+            json={"source": "CALLIE", "event": event, "payload": payload},
+            headers={"X-CALLIE-Source": "CALLIE"}, timeout=20)
+        result.raise_for_status()
+        return jsonify(ok=True, provider="zapier", status_code=result.status_code), 202
+    except requests.RequestException:
+        log.exception("Zapier webhook delivery failed")
+        return jsonify(error="Zapier webhook delivery failed"), 502
 
 @app.get("/")
 def home():
