@@ -188,7 +188,8 @@ def automation_trigger():
 
 @app.get("/")
 def home():
-    return Response(PWA_HTML, mimetype="text/html")
+    from flask import send_from_directory
+    return send_from_directory(os.path.dirname(os.path.abspath(__file__)), "index.html")
 
 @app.get("/health")
 def health():
