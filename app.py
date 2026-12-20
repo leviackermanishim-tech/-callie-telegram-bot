@@ -96,12 +96,14 @@ def callie_reply(session_id, text):
     clean=(text or "").strip()
     command=clean.split()[0].lower() if clean else ""
     if command in ("/start","/help"):
-        return "CALLIE online. Send me a goal, question, or decision. Commands: /status, /clear, /help."
+        return "CALLIE online. Send me a goal, question, or decision. Commands: /status, /clear, /improve, /help."
     if command in ("/status","/brain"):
         return (f"CALLIE systems check\\nBackend: running\\nTelegram: {'connected' if TOKEN else 'not configured'}\\n"
                 f"AI brain: {'Gemini connected' if GEMINI_API_KEY and AI_PROVIDER == 'gemini' else ('OpenAI connected' if OPENAI_API_KEY else 'awaiting secure API key')}\\n"
                 "Conversation memory: temporary while this service is running\\n"
                 "Phone controls and always-on wake word: not enabled.")
+    if command=="/improve":
+        return "Improvement protocol active. Tell me what should work better; I can analyse it and propose a concrete change, but I never modify my own code or permissions without approval."
     if command=="/clear":
         with history_lock: history.pop(str(session_id),None)
         return "Short-term conversation context cleared."
@@ -123,7 +125,7 @@ def home():
 @app.get("/health")
 def health():
     return jsonify(service="CALLIE",status="ok",telegram_configured=bool(TOKEN),
-      ai_configured=bool(GEMINI_API_KEY or OPENAI_API_KEY),provider=("gemini" if GEMINI_API_KEY and AI_PROVIDER == "gemini" else ("openai" if OPENAI_API_KEY else None)),model=AI_MODEL)
+      ai_configured=bool((GEMINI_API_KEY and AI_PROVIDER == "gemini") or OPENAI_API_KEY),provider=("gemini" if GEMINI_API_KEY and AI_PROVIDER == "gemini" else ("openai" if OPENAI_API_KEY else None)),model=AI_MODEL if AI_PROVIDER == "gemini" else OPENAI_MODEL)
 
 @app.get("/manifest.webmanifest")
 def manifest():
@@ -149,7 +151,6 @@ def web_chat():
     if not session_id: return jsonify(error="Session is missing"),400
     return jsonify(reply=callie_reply(session_id,message))
 
-@app.post("/telegram/webhook")
 def telegram_voice_to_text(file_id):
     meta = requests.get(f"{TELEGRAM_API}/getFile", params={"file_id": file_id}, timeout=20)
     meta.raise_for_status()
@@ -163,6 +164,7 @@ def telegram_voice_to_text(file_id):
     ]}]
     return gemini_generate(contents)
 
+@app.post("/telegram/webhook")
 def telegram_webhook():
     if WEBHOOK_SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token")!=WEBHOOK_SECRET:
         return jsonify(error="unauthorized"),401
