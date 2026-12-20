@@ -4,6 +4,7 @@ import threading
 import requests
 import base64
 from flask import Flask, request, jsonify, Response
+from skill_registry import SKILLS, detect_skills
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("callie")
@@ -110,13 +111,47 @@ def callie_reply(session_id, text):
     if command=="/about":
         return "I'm CALLIE, your strategic personal assistant. Voice input is available in the web app where your browser supports it. Always-on wake-word and native Android widget are not active yet."
     if not clean: return "I'm listening. What's the objective?"
-    try: return ai_reply(session_id,clean)
+    try:
+        selected = detect_skills(clean)
+        if selected:
+            context = "\n".join(f"- {s['name']}: {s['description']} Integrations: {', '.join(s['requires'])}. Mode: {s['mode']}." for s in selected)
+            prompt = ("Relevant CALLIE skills:\n" + context +
+              "\nUse these capabilities to prepare a practical result. State which integrations are missing. Never claim an external action occurred unless confirmed. Get explicit approval before sending messages, booking, or contacting prospects.\nUSER REQUEST: " + clean)
+            return ai_reply(session_id, prompt)
+        return ai_reply(session_id, clean)
     except requests.RequestException:
         log.exception("AI provider request failed")
         return "I couldn't reach the AI service. Please try again."
     except Exception:
         log.exception("CALLIE response failed")
         return "Something went wrong while processing that. Please try again."
+
+@app.get("/api/skills")
+def list_skills():
+    return jsonify(agent="CALLIE", skills=SKILLS,
+      note="External execution requires the listed provider integrations and credentials.")
+
+@app.post("/api/agent")
+def unified_agent():
+    data = request.get_json(silent=True) or {}
+    message = str(data.get("message", "")).strip()
+    session_id = str(data.get("session_id", "web-agent"))[:80]
+    if not message:
+        return jsonify(error="Message is empty"), 400
+    selected = detect_skills(message)
+    context = "\n".join(f"- {s['name']}: {s['description']} Integrations: {', '.join(s['requires'])}. Mode: {s['mode']}." for s in selected)
+    prompt = ("You are CALLIE, one coordinated business operations agent. " +
+      "Produce useful drafts and plans; state missing integrations. Never fabricate data or claim an external action ran. " +
+      "Get explicit approval before sending messages, booking, or contacting leads.\n" +
+      ("Relevant skills:\n" + context + "\n" if context else "") + "USER REQUEST: " + message)
+    try:
+        return jsonify(reply=ai_reply(session_id, prompt), matched_skills=[s["id"] for s in selected])
+    except requests.RequestException:
+        log.exception("Unified agent provider request failed")
+        return jsonify(error="AI provider unavailable. Check Render environment configuration."), 503
+    except Exception:
+        log.exception("Unified agent request failed")
+        return jsonify(error="CALLIE could not process this request."), 500
 
 @app.get("/")
 def home():
