@@ -44,5 +44,18 @@ function attachVoice(input){
 }
 attachVoice($("#prompt"));attachVoice($("#prompt2"));
 
+
+async function restoreHistory(target){
+ try{
+  const response=await fetch('/api/history?session_id='+encodeURIComponent(sessionId));
+  if(!response.ok)return;
+  const data=await response.json();
+  if(!Array.isArray(data.messages)||!data.messages.length)return;
+  target.replaceChildren();
+  data.messages.forEach(m=>addMessage(target,m.content,m.role==='user'?'user':'bot'));
+ }catch(e){}
+}
+restoreHistory($('#chatlog'));restoreHistory($('#chatlog2'));
+
 loadStatus();
 </script></body></html>
