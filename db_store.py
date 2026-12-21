@@ -4,6 +4,8 @@ from psycopg2.extras import RealDictCursor
 
 _lock = threading.Lock()
 _ready = False
+_fallback = {}
+_fallback_lock = threading.Lock()
 
 def _connect():
     url = os.getenv("DATABASE_URL", "").strip()
@@ -59,8 +61,12 @@ def _conversation(cur, session_id):
     return cur.fetchone()[0]
 
 def load_history(session_id, limit=12):
-    init_db()
-    conn = _connect()
+    try:
+        init_db()
+        conn = _connect()
+    except Exception:
+        with _fallback_lock:
+            return list(_fallback.get(str(session_id), []))[-int(limit):]
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute("""SELECT m.role,m.content FROM callie_messages m
@@ -71,8 +77,15 @@ def load_history(session_id, limit=12):
     finally: conn.close()
 
 def save_exchange(session_id, user_text, assistant_text, provider=None, model=None):
-    init_db()
-    conn = _connect()
+    try:
+        init_db()
+        conn = _connect()
+    except Exception:
+        with _fallback_lock:
+            items = _fallback.setdefault(str(session_id), [])
+            items.extend([{"role":"user","content":user_text},{"role":"assistant","content":assistant_text}])
+            _fallback[str(session_id)] = items[-12:]
+        return
     try:
         with conn.cursor() as cur:
             cid = _conversation(cur, session_id)
