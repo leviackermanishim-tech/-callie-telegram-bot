@@ -188,7 +188,7 @@ def home():
 
 @app.get("/health")
 def health():
-    return jsonify(service="CALLIE",status="ok",telegram_configured=bool(TOKEN),
+    return jsonify(service="CALLIE",status="ok",database_configured=bool(os.getenv("DATABASE_URL")),telegram_configured=bool(TOKEN),
       ai_configured=bool((GEMINI_API_KEY and AI_PROVIDER == "gemini") or OPENAI_API_KEY),provider=("gemini" if GEMINI_API_KEY and AI_PROVIDER == "gemini" else ("openai" if OPENAI_API_KEY else None)),model=AI_MODEL if AI_PROVIDER == "gemini" else OPENAI_MODEL)
 
 @app.get("/manifest.webmanifest")
