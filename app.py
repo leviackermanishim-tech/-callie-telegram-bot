@@ -6,6 +6,7 @@ import base64
 import hmac
 from flask import Flask, request, jsonify, Response
 from skill_registry import SKILLS, detect_skills
+from db_store import load_history, save_exchange
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("callie")
@@ -67,31 +68,25 @@ def gemini_generate(contents):
 
 def ai_reply(session_id, user_text):
     if AI_PROVIDER == "gemini" and GEMINI_API_KEY:
-        with history_lock:
-            prior = history.get(str(session_id), [])[-MAX_HISTORY_MESSAGES:]
+        prior = load_history(str(session_id), MAX_HISTORY_MESSAGES)
         contents = [{"role": "model" if x["role"] == "assistant" else "user",
                      "parts": [{"text": x["content"]}]} for x in prior]
         contents.append({"role": "user", "parts": [{"text": user_text}]})
         answer = gemini_generate(contents)
-        with history_lock:
-            history[str(session_id)] = (prior + [{"role":"user","content":user_text},
-                {"role":"assistant","content":answer}])[-MAX_HISTORY_MESSAGES:]
+        save_exchange(str(session_id), user_text, answer, AI_PROVIDER, AI_MODEL)
         return answer
     if not OPENAI_API_KEY:
         return ("CALLIE is online, but the AI brain is not connected yet. Add OPENAI_API_KEY "
                 "in Render Environment to enable intelligent replies. ChatGPT subscriptions "
                 "do not automatically include API credits.")
-    with history_lock:
-        prior = history.get(str(session_id), [])[-MAX_HISTORY_MESSAGES:]
+    prior = load_history(str(session_id), MAX_HISTORY_MESSAGES)
     payload = [{"role":"system","content":SYSTEM_PROMPT}] + prior + [{"role":"user","content":user_text}]
     response = requests.post(OPENAI_API,
       headers={"Authorization":f"Bearer {OPENAI_API_KEY}","Content-Type":"application/json"},
       json={"model":OPENAI_MODEL,"messages":payload,"temperature":0.7}, timeout=45)
     response.raise_for_status()
     answer = response.json()["choices"][0]["message"]["content"].strip()
-    with history_lock:
-        history[str(session_id)] = (prior + [{"role":"user","content":user_text},
-          {"role":"assistant","content":answer}])[-MAX_HISTORY_MESSAGES:]
+    save_exchange(str(session_id), user_text, answer, "openai", OPENAI_MODEL)
     return answer
 
 def callie_reply(session_id, text):
